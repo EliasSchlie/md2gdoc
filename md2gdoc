@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# md2gdoc - Convert a Markdown file to a Google Doc
+#
+# Usage: md2gdoc <file.md> [--name "Doc Title"] [--parent FOLDER_ID]
+#
+# Requires: pandoc, gws (Google Workspace CLI)
+
+VERSION="0.1.0"
+
+usage() {
+  cat <<EOF
+Usage: md2gdoc <file.md> [options]
+
+Convert a Markdown file to a Google Doc with proper formatting.
+
+Options:
+  --name NAME       Document title (default: filename without extension)
+  --parent ID       Google Drive folder ID to place the doc in
+  --keep-html       Keep the intermediate HTML file
+  --no-cleanup      Don't delete intermediate Drive files
+  -h, --help        Show this help
+  -v, --version     Show version
+
+Requires:
+  pandoc            For Markdown to HTML conversion
+  gws               Google Workspace CLI (for Drive/Docs API access)
+
+Examples:
+  md2gdoc proposal.md
+  md2gdoc proposal.md --name "My Proposal"
+  md2gdoc proposal.md --parent 1abc2def3ghi
+EOF
+}
+
+# Parse args
+FILE=""
+DOC_NAME=""
+PARENT_ID=""
+KEEP_HTML=false
+NO_CLEANUP=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "md2gdoc $VERSION"; exit 0 ;;
+    --name) DOC_NAME="$2"; shift 2 ;;
+    --parent) PARENT_ID="$2"; shift 2 ;;
+    --keep-html) KEEP_HTML=true; shift ;;
+    --no-cleanup) NO_CLEANUP=true; shift ;;
+    -*) echo "Unknown option: $1" >&2; exit 1 ;;
+    *)
+      if [[ -z "$FILE" ]]; then
+        FILE="$1"
+      else
+        echo "Unexpected argument: $1" >&2; exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$FILE" ]]; then
+  echo "Error: no input file specified" >&2
+  usage >&2
+  exit 1
+fi
+
+if [[ ! -f "$FILE" ]]; then
+  echo "Error: file not found: $FILE" >&2
+  exit 1
+fi
+
+# Check dependencies
+for cmd in pandoc gws; do
+  if ! command -v "$cmd" &>/dev/null; then
+    echo "Error: $cmd is required but not installed" >&2
+    exit 1
+  fi
+done
+
+# Default doc name from filename
+if [[ -z "$DOC_NAME" ]]; then
+  DOC_NAME="$(basename "$FILE" .md)"
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LUA_FILTER="$SCRIPT_DIR/bold-to-heading.lua"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+MD_PROCESSED="$TMPDIR/processed.md"
+HTML_FILE="$TMPDIR/output.html"
+
+# --- Step 1: Pre-process markdown ---
+# Insert blank lines after bold-only lines that are followed by list items,
+# so pandoc treats them as separate blocks (heading + list).
+# Also strip YAML frontmatter.
+python3 - "$FILE" "$MD_PROCESSED" << 'PYTHON'
+import sys
+import re
+
+with open(sys.argv[1], 'r') as f:
+    content = f.read()
+
+# Strip YAML frontmatter
+if content.startswith('---'):
+    end = content.find('---', 3)
+    if end != -1:
+        content = content[end + 3:].lstrip('\n')
+
+lines = content.split('\n')
+result = []
+
+for i, line in enumerate(lines):
+    result.append(line)
+    stripped = line.strip()
+    if i + 1 >= len(lines):
+        continue
+    next_line = lines[i + 1].strip()
+    next_is_list = next_line.startswith('- ') or next_line.startswith('* ') or re.match(r'^\d+\.', next_line)
+
+    # Bold-only line followed by anything (ensure pandoc treats it as a separate block)
+    if re.match(r'^\*\*[^*]+\*\*$', stripped):
+        if next_line and not next_line == '':
+            result.append('')
+    # Regular text line followed by a list item (ensure list starts as a new block)
+    elif stripped and not stripped.startswith('#') and not stripped.startswith('- ') and not stripped.startswith('* ') and next_is_list:
+        if not stripped == '':
+            result.append('')
+
+with open(sys.argv[2], 'w') as f:
+    f.write('\n'.join(result))
+PYTHON
+
+# --- Step 2: Convert to HTML with pandoc + lua filter ---
+FILTER_ARGS=""
+if [[ -f "$LUA_FILTER" ]]; then
+  FILTER_ARGS="--lua-filter=$LUA_FILTER"
+fi
+
+pandoc "$MD_PROCESSED" -f markdown -t html $FILTER_ARGS -o "$HTML_FILE"
+
+if $KEEP_HTML; then
+  HTML_COPY="${FILE%.md}.html"
+  cp "$HTML_FILE" "$HTML_COPY"
+  echo "HTML saved to: $HTML_COPY" >&2
+fi
+
+# --- Step 3: Upload HTML to Google Drive ---
+# gws drive +upload needs the file in the current directory tree
+UPLOAD_FILE="$(pwd)/.md2gdoc-upload-$$.html"
+cp "$HTML_FILE" "$UPLOAD_FILE"
+trap 'rm -f "$UPLOAD_FILE"; rm -rf "$TMPDIR"' EXIT
+
+UPLOAD_RESULT=$(gws drive +upload "$UPLOAD_FILE" --name "$DOC_NAME.html" 2>/dev/null)
+HTML_FILE_ID=$(echo "$UPLOAD_RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+
+if [[ -z "$HTML_FILE_ID" ]]; then
+  echo "Error: failed to upload HTML to Drive" >&2
+  exit 1
+fi
+
+# --- Step 4: Copy as Google Doc (triggers conversion) ---
+COPY_JSON="{\"name\":\"$DOC_NAME\",\"mimeType\":\"application/vnd.google-apps.document\""
+if [[ -n "$PARENT_ID" ]]; then
+  COPY_JSON="$COPY_JSON,\"parents\":[\"$PARENT_ID\"]"
+fi
+COPY_JSON="$COPY_JSON}"
+
+COPY_RESULT=$(gws drive files copy --params "{\"fileId\":\"$HTML_FILE_ID\"}" --json "$COPY_JSON" 2>/dev/null)
+DOC_ID=$(echo "$COPY_RESULT" | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+
+if [[ -z "$DOC_ID" ]]; then
+  echo "Error: failed to convert to Google Doc" >&2
+  # Clean up HTML file from Drive
+  gws drive files delete --params "{\"fileId\":\"$HTML_FILE_ID\"}" &>/dev/null || true
+  exit 1
+fi
+
+# --- Step 5: Clean up intermediate HTML from Drive ---
+if ! $NO_CLEANUP; then
+  gws drive files delete --params "{\"fileId\":\"$HTML_FILE_ID\"}" &>/dev/null || true
+fi
+
+# --- Output ---
+echo "https://docs.google.com/document/d/$DOC_ID/edit"
