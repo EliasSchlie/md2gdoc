@@ -15,7 +15,7 @@ Headings, bold text, bullet lists, and nested structure are preserved. No manual
 ## Requirements
 
 - [pandoc](https://pandoc.org/installing.html)
-- [gws](https://github.com/EliasSchlie/gws) (Google Workspace CLI, authenticated)
+- [gws](https://github.com/googleworkspace/cli) (Google Workspace CLI, authenticated)
 - Python 3
 
 ## Install
@@ -50,16 +50,17 @@ md2gdoc document.md --parent FOLDER_ID
 
 | Markdown | Google Docs |
 |----------|-------------|
+| `# Heading` | Heading 1 |
 | `## Heading` | Heading 2 |
 | `### Heading` | Heading 3 |
 | `**Bold-only line**` | Heading 3 |
 | `- item` | Bullet list |
+| Nested lists (`- item\n  - sub`) | Indented bullet list |
 | `**label**: text` in a list | Bold label in bullet |
+| Tables | Google Docs tables |
 | Regular paragraphs | Normal text |
 | YAML frontmatter | Stripped |
 
 ## Limitations
 
-- Tables are not converted (pandoc HTML tables don't map to Google Docs tables via Drive conversion)
-- Images/embeds are not supported
-- Nested lists may not preserve all indent levels
+- Images and embeds are not supported
